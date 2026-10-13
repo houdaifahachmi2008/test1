@@ -779,3 +779,147 @@ def style_tabs(st, tabs):
         ppr.remove(t)
     for val, cm in tabs:
         st.paragraph_format.tab_stops.add_tab_stop(Cm(cm), {'left': 0, 'center': 1, 'right': 2}[val])
+
+
+# ---------------------------------------------------------------- footnotes
+from lxml import etree
+RT_FOOT = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes'
+CT_FOOT = 'application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml'
+
+
+class NotesPart:
+    def __init__(self, d, kind='footnotes'):
+        self.d = d
+        self.kind = kind
+        self.part = None
+        rt = RT_FOOT if kind == 'footnotes' else RT_FOOT.replace('footnotes', 'endnotes')
+        for r in d.part.rels.values():
+            if r.reltype == rt:
+                self.part = r.target_part
+        if self.part is None:
+            from docx.opc.part import Part
+            from docx.opc.packuri import PackURI
+            tag = 'footnote' if kind == 'footnotes' else 'endnote'
+            xml = ('<w:%s xmlns:w="%s" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                   '<w:%s w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:%s>'
+                   '<w:%s w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:%s>'
+                   '</w:%s>') % (kind, WNS, tag, tag, tag, tag, kind)
+            self.part = Part(PackURI('/word/%s.xml' % kind), CT_FOOT if kind == 'footnotes' else CT_FOOT.replace('footnotes', 'endnotes'),
+                             xml.encode('utf-8'), d.part.package)
+            d.part.relate_to(self.part, rt)
+            ensure_footnote_styles(d)
+        if hasattr(self.part, '_element'):
+            self.root = self.part._element
+            self.xmlpart = True
+        else:
+            self.root = etree.fromstring(self.part.blob)
+            self.xmlpart = False
+        self.tag = 'footnote' if kind == 'footnotes' else 'endnote'
+
+    def notes(self):
+        return self.root.findall(qn('w:' + self.tag))
+
+    def get(self, nid):
+        for n in self.notes():
+            if n.get(qn('w:id')) == str(nid):
+                return n
+
+    def flush(self):
+        if not self.xmlpart:
+            self.part._blob = etree.tostring(self.root, xml_declaration=True, encoding='UTF-8', standalone=True)
+
+    def next_id(self):
+        return max([int(n.get(qn('w:id'))) for n in self.notes()] + [0]) + 1
+
+    def new_note(self, texts, text_style=None, ref_style=None, rpr=None):
+        """texts: list of paragraph strings. returns id."""
+        d = self.d
+        text_style = text_style or sid(d, 'footnote text' if self.tag == 'footnote' else 'endnote text')
+        ref_style = ref_style or sid(d, 'footnote reference' if self.tag == 'footnote' else 'endnote reference')
+        nid = self.next_id()
+        n = etree.SubElement(self.root, qn('w:' + self.tag)); n.set(qn('w:id'), str(nid))
+        for i, t in enumerate(texts):
+            p = etree.SubElement(n, qn('w:p'))
+            ppr = etree.SubElement(p, qn('w:pPr')); ps = etree.SubElement(ppr, qn('w:pStyle')); ps.set(qn('w:val'), text_style)
+            if i == 0:
+                r = etree.SubElement(p, qn('w:r')); rp = etree.SubElement(r, qn('w:rPr')); rs = etree.SubElement(rp, qn('w:rStyle')); rs.set(qn('w:val'), ref_style)
+                if rpr is not None:
+                    for c in rpr:
+                        rp.append(copy.deepcopy(c))
+                etree.SubElement(r, qn('w:%sRef' % self.tag))
+                t = ' ' + t
+            r = etree.SubElement(p, qn('w:r'))
+            if rpr is not None:
+                r.append(copy.deepcopy(rpr))
+            te = etree.SubElement(r, qn('w:t')); te.text = t; te.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+        return nid
+
+
+def ensure_footnote_styles(d):
+    from docx.enum.style import WD_STYLE_TYPE
+    names = [s.name for s in d.styles]
+    if 'footnote text' not in names:
+        s = d.styles.add_style('footnote text', WD_STYLE_TYPE.PARAGRAPH); s.element.set(qn('w:styleId'), 'FootnoteText')
+        s.base_style = d.styles['Normal']; s.font.size = Pt(10); s.paragraph_format.space_after = Pt(0)
+        s.paragraph_format.line_spacing = 1.0
+        s.element.append(el('w:unhideWhenUsed'))
+    if 'footnote reference' not in names:
+        s = d.styles.add_style('footnote reference', WD_STYLE_TYPE.CHARACTER); s.element.set(qn('w:styleId'), 'FootnoteReference')
+        s.font.superscript = True
+        s.element.append(el('w:unhideWhenUsed'))
+
+
+def note_reference_run(d, nid, kind='footnote', rpr=None):
+    r = OxmlElement('w:r')
+    rp = OxmlElement('w:rPr')
+    rs = el('w:rStyle'); rs.set(qn('w:val'), sid(d, '%s reference' % kind)); rp.append(rs)
+    if rpr is not None:
+        for c in rpr:
+            if c.tag != qn('w:rStyle'):
+                rp.append(copy.deepcopy(c))
+    r.append(rp)
+    fr = el('w:%sReference' % kind); fr.set(qn('w:id'), str(nid)); r.append(fr)
+    return r
+
+
+def split_run_at(p, needle, after=True, occurrence=0):
+    """Find needle in paragraph text, split the run so that a position right after (or before) it is a run boundary.
+    Returns the run element after which (after=True) the insertion should happen."""
+    runs = [r for r in p._p.iter(qn('w:r')) if r.find(qn('w:t')) is not None]
+    full = ''.join(''.join(t.text or '' for t in r.findall(qn('w:t'))) for r in runs)
+    idx = -1
+    start = 0
+    for _ in range(occurrence + 1):
+        idx = full.find(needle, start)
+        start = idx + 1
+    if idx < 0:
+        raise KeyError(needle)
+    pos = idx + len(needle) if after else idx
+    acc = 0
+    for r in runs:
+        ts = r.findall(qn('w:t'))
+        txt = ''.join(t.text or '' for t in ts)
+        if acc + len(txt) >= pos and (after or acc + len(txt) > pos):
+            k = pos - acc
+            if k == len(txt):
+                return r
+            if k == 0:
+                return r.getprevious()
+            # split
+            for t in ts[1:]:
+                r.remove(t)
+            ts[0].text = txt[:k]; ts[0].set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+            r2 = copy.deepcopy(r)
+            r2.findall(qn('w:t'))[0].text = txt[k:]
+            r.addnext(r2)
+            return r
+        acc += len(txt)
+    return runs[-1]
+
+
+def insert_footnote(d, notes, p, needle, texts, kind='footnote', occurrence=0, rpr=None):
+    nid = notes.new_note(texts, rpr=rpr)
+    r = split_run_at(p, needle, True, occurrence)
+    rpr_src = r.find(qn('w:rPr'))
+    r.addnext(note_reference_run(d, nid, kind, rpr_src))
+    return nid
